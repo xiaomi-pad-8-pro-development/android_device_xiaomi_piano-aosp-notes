@@ -1,0 +1,26 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="new_note" android:icon="@drawable/ic_note_add_24"
+        android:shortcutShortLabel="@string/shortcut_new_note">
+        <intent android:action="android.intent.action.CREATE_NOTE"
+            android:targetPackage="com.alxp.pianonotes"
+            android:targetClass="com.alxp.pianonotes.NotesActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="handwriting" android:icon="@drawable/ic_draw_24"
+        android:shortcutShortLabel="@string/shortcut_handwriting">
+        <intent android:action="com.alxp.pianonotes.CREATE_INK"
+            android:targetPackage="com.alxp.pianonotes"
+            android:targetClass="com.alxp.pianonotes.NotesActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="new_task" android:icon="@drawable/ic_notes_24"
+        android:shortcutShortLabel="@string/shortcut_new_task">
+        <intent android:action="com.alxp.pianonotes.CREATE_TASK"
+            android:targetPackage="com.alxp.pianonotes"
+            android:targetClass="com.alxp.pianonotes.NotesActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="mind_map" android:icon="@drawable/ic_folder_24"
+        android:shortcutShortLabel="@string/shortcut_mind_map">
+        <intent android:action="com.alxp.pianonotes.CREATE_MIND_MAP"
+            android:targetPackage="com.alxp.pianonotes"
+            android:targetClass="com.alxp.pianonotes.NotesActivity" />
+    </shortcut>
+</shortcuts>

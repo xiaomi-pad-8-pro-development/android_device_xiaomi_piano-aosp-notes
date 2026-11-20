@@ -69,10 +69,10 @@ public final class Reminders extends BroadcastReceiver {
         String text;
         try (NoteStore store = new NoteStore(context)) {
             NoteStore.Note note = store.get(noteId);
-            if (note == null) return;
+            if (note == null || note.deleted != 0 || note.remindAt == 0) return;
             store.setReminder(noteId, 0);
-            title = note.title.isEmpty() ? "Note reminder" : note.title;
-            text = note.ink ? "Handwritten note" : note.body;
+            title = note.hidden || note.title.isEmpty() ? "Note reminder" : note.title;
+            text = note.hidden ? "Unlock hidden notes to view." : note.ink ? "Handwritten note" : note.body;
         }
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Reminders",

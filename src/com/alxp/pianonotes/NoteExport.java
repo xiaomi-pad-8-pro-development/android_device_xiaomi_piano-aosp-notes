@@ -10,8 +10,6 @@ import android.text.Layout;
 import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextPaint;
-import android.text.style.StrikethroughSpan;
-import android.text.style.StyleSpan;
 import android.view.View;
 
 import java.io.IOException;
@@ -68,11 +66,13 @@ final class NoteExport {
 
     /** Draws a view, such as a handwriting page, on white. */
     static Bitmap renderView(View view) {
-        Bitmap bitmap = Bitmap.createBitmap(Math.max(1, view.getWidth()),
-                Math.max(1, view.getHeight()), Bitmap.Config.ARGB_8888);
+        Bitmap bitmap = Bitmap.createBitmap(view instanceof InkView ? (int) InkView.PAGE_WIDTH
+                : Math.max(1, view.getWidth()), view instanceof InkView ? (int) InkView.PAGE_HEIGHT
+                : Math.max(1, view.getHeight()), Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
         canvas.drawColor(Color.WHITE);
-        view.draw(canvas);
+        if (view instanceof InkView) ((InkView) view).drawDocument(canvas);
+        else view.draw(canvas);
         return bitmap;
     }
 
@@ -114,6 +114,26 @@ final class NoteExport {
         }
     }
 
+    static void writeInkPdf(InkView ink, OutputStream out) throws IOException {
+        PdfDocument document = new PdfDocument();
+        try {
+            float scale = Math.min((PAGE_WIDTH - 2f * MARGIN) / InkView.PAGE_WIDTH,
+                    (PAGE_HEIGHT - 2f * MARGIN) / InkView.PAGE_HEIGHT);
+            for (int i = 0; i < ink.pageCount(); i++) {
+                PdfDocument.Page page = document.startPage(new PdfDocument.PageInfo.Builder(
+                        PAGE_WIDTH, PAGE_HEIGHT, i + 1).create());
+                Canvas canvas = page.getCanvas();
+                canvas.save();
+                canvas.translate(MARGIN, MARGIN);
+                canvas.scale(scale, scale);
+                ink.drawDocumentPage(canvas, i);
+                canvas.restore();
+                document.finishPage(page);
+            }
+            document.writeTo(out);
+        } finally { document.close(); }
+    }
+
     static void writeMarkdown(String title, Spanned body, OutputStream out) throws IOException {
         out.write(markdown(title, body).getBytes(StandardCharsets.UTF_8));
     }
@@ -144,35 +164,62 @@ final class NoteExport {
         else if (RichText.CHECK_OPEN.equals(marker)) prefix += "- [ ] ";
         else if (RichText.CHECK_DONE.equals(marker)) prefix += "- [x] ";
         else if (marker != null) prefix += marker;
-        String heading = "";
+        if (start == end) return prefix;
         for (RichText.HeadingSpan span : body.getSpans(textStart, end, RichText.HeadingSpan.class)) {
             if (body.getSpanStart(span) <= textStart) {
-                heading = span.getSizeChange() > 1.4f ? "## " : "### ";
+                prefix += "#".repeat(Math.min(6, span.level + 1)) + " ";
+                break;
             }
         }
-        StringBuilder text = new StringBuilder();
-        for (int i = textStart; i < end; i++) {
-            text.append(markers(body, i, true));
-            text.append(body.charAt(i));
-            text.append(markers(body, i + 1, false));
+        String quote = "", align = "";
+        for (Object span : body.getSpans(start, start + 1, Object.class)) {
+            String type = RichText.typeOf(span);
+            if (RichText.QUOTE.equals(type)) quote = "> ";
+            else if (RichText.CENTER.equals(type)) align = "center";
+            else if (RichText.END.equals(type)) align = "right";
         }
-        return prefix + heading + text;
+        String value = quote + prefix + markdownMarks(body, textStart, end);
+        return align.isEmpty() ? value : "<" + align + ">" + value + "</" + align + ">";
     }
 
-    /** Bold and strikethrough markers that open at or close just before an offset. */
-    private static String markers(Spanned body, int at, boolean opening) {
-        StringBuilder out = new StringBuilder();
-        for (Object span : body.getSpans(Math.max(0, at - 1), Math.min(body.length(), at + 1),
-                Object.class)) {
-            int edge = opening ? body.getSpanStart(span) : body.getSpanEnd(span);
-            if (edge != at) continue;
-            if (span instanceof StyleSpan
-                    && ((StyleSpan) span).getStyle() == android.graphics.Typeface.BOLD) {
-                out.append("**");
-            } else if (span instanceof StrikethroughSpan) {
-                out.append("~~");
+    // A stable nesting order also handles partially overlapping Android style ranges.
+    private static String markdownMarks(Spanned body, int start, int end) {
+        String[] styles = {RichText.BOLD, RichText.ITALIC, RichText.STRIKE,
+                RichText.UNDERLINE, RichText.HIGHLIGHT, RichText.CODE};
+        String[] open = {"**", "_", "~~", "<u>", "==", "`"};
+        String[] close = {"**", "_", "~~", "</u>", "==", "`"};
+        java.util.List<Integer> active = new java.util.ArrayList<>();
+        StringBuilder text = new StringBuilder();
+        for (int i = start; i < end;) {
+            int next = body.nextSpanTransition(i, end, Object.class);
+            java.util.List<Integer> wanted = new java.util.ArrayList<>();
+            for (int j = 0; j < styles.length; j++) {
+                if (RichText.covers(body, styles[j], i, next)) wanted.add(j);
             }
+            int common = 0;
+            while (common < Math.min(active.size(), wanted.size())
+                    && active.get(common).equals(wanted.get(common))) common++;
+            for (int j = active.size() - 1; j >= common; j--) text.append(close[active.get(j)]);
+            for (int j = common; j < wanted.size(); j++) {
+                int style = wanted.get(j);
+                if (RichText.CODE.equals(styles[style])) {
+                    int run = 0, longest = 0;
+                    for (int k = i; k < end; k++) {
+                        run = body.charAt(k) == '`' ? run + 1 : 0;
+                        longest = Math.max(longest, run);
+                    }
+                    String fence = "`".repeat(longest + 1);
+                    open[style] = longest == 0 ? fence : fence + " ";
+                    close[style] = longest == 0 ? fence : " " + fence;
+                }
+                text.append(open[style]);
+            }
+            text.append(body, i, next);
+            active = wanted;
+            i = next;
         }
-        return out.toString();
+        for (int j = active.size() - 1; j >= 0; j--) text.append(close[active.get(j)]);
+        return text.toString();
     }
+
 }

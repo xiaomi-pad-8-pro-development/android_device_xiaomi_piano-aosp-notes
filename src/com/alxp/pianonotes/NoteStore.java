@@ -12,7 +12,7 @@ import java.util.List;
 
 final class NoteStore extends SQLiteOpenHelper {
     private static final String DATABASE = "piano_notes.db";
-    private static final int VERSION = 5;
+    private static final int VERSION = 6;
     /** Notes in the trash longer than this are deleted for good. */
     private static final long TRASH_DAYS_MS = 30L * 24 * 60 * 60 * 1000;
 
@@ -33,6 +33,7 @@ final class NoteStore extends SQLiteOpenHelper {
         addRichText(db);
         addTasks(db);
         addExtras(db);
+        addCreated(db);
     }
 
     /** Schema 5: reminders, hidden notes and mind maps. */
@@ -67,12 +68,18 @@ final class NoteStore extends SQLiteOpenHelper {
         db.execSQL("ALTER TABLE notes ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
     }
 
+    private static void addCreated(SQLiteDatabase db) {
+        db.execSQL("ALTER TABLE notes ADD COLUMN created INTEGER NOT NULL DEFAULT 0");
+        db.execSQL("UPDATE notes SET created = updated");
+    }
+
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (newVersion == 5 && oldVersion >= 1 && oldVersion <= 4) {
+        if (newVersion == 6 && oldVersion >= 1 && oldVersion <= 5) {
             if (oldVersion < 2) addOrganizing(db);
             if (oldVersion < 3) addRichText(db);
             if (oldVersion < 4) addTasks(db);
-            addExtras(db);
+            if (oldVersion < 5) addExtras(db);
+            addCreated(db);
             return;
         }
         // Fail closed until an explicit forward migration is added. SQLiteOpenHelper
@@ -95,20 +102,31 @@ final class NoteStore extends SQLiteOpenHelper {
         values.put("ink_json", inkJson == null ? "" : inkJson);
         values.put("spans", spans == null ? "" : spans);
         values.put("updated", now);
-        if (id < 0) return getWritableDatabase().insertOrThrow("notes", null, values);
-        int changed = getWritableDatabase().update("notes", values, "_id=?",
-                new String[]{Long.toString(id)});
-        return changed == 0
-                ? getWritableDatabase().insertOrThrow("notes", null, values) : id;
+        SQLiteDatabase db = getWritableDatabase();
+        if (id >= 0 && db.update("notes", values, "_id=?",
+                new String[]{Long.toString(id)}) != 0) return id;
+        values.put("created", now);
+        return db.insertOrThrow("notes", null, values);
     }
 
     List<NoteSummary> listSummaries() {
+        return listSummaries("", false, false);
+    }
+
+    List<NoteSummary> listSummaries(String query, boolean byCreation, boolean oldestFirst) {
+        String order = (byCreation ? "created" : "updated") + (oldestFirst ? " ASC" : " DESC");
+        String direction = oldestFirst ? " ASC" : " DESC";
+        String sql = "SELECT _id, title, CASE WHEN is_ink != 0 THEN 'Ink page' "
+                + "ELSE substr(body, 1, 90) END, is_ink, updated, "
+                + "folder_id, pinned, deleted, remind_at, hidden, mindmap FROM notes";
+        String[] args = null;
+        if (!query.isEmpty()) {
+            sql += " WHERE instr(lower(title),lower(?)) > 0 OR instr(lower(body),lower(?)) > 0";
+            args = new String[]{query, query};
+        }
         List<NoteSummary> result = new ArrayList<>();
-        try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT _id, title, CASE WHEN is_ink != 0 THEN 'Ink page' "
-                        + "ELSE substr(body, 1, 90) END, is_ink, updated, "
-                        + "folder_id, pinned, deleted, remind_at, hidden, mindmap "
-                        + "FROM notes ORDER BY pinned DESC, updated DESC, _id DESC", null)) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql
+                + " ORDER BY pinned DESC, " + order + ", _id" + direction, args)) {
             while (cursor.moveToNext()) {
                 NoteSummary summary = new NoteSummary(cursor.getLong(0), cursor.getString(1),
                         cursor.getString(2), cursor.getInt(3) != 0, cursor.getLong(4),
@@ -125,7 +143,7 @@ final class NoteStore extends SQLiteOpenHelper {
     Note get(long id) {
         try (Cursor cursor = getReadableDatabase().query("notes",
                 new String[]{"_id", "title", "body", "is_ink", "ink_json", "updated", "spans",
-                        "mindmap", "remind_at"},
+                        "mindmap", "remind_at", "hidden", "deleted"},
                 "_id=?", new String[]{Long.toString(id)}, null, null, null)) {
             if (!cursor.moveToFirst()) return null;
             Note note = new Note(cursor.getLong(0), cursor.getString(1), cursor.getString(2),
@@ -133,6 +151,8 @@ final class NoteStore extends SQLiteOpenHelper {
                     cursor.getString(6));
             note.mindmap = cursor.getInt(7) != 0;
             note.remindAt = cursor.getLong(8);
+            note.hidden = cursor.getInt(9) != 0;
+            note.deleted = cursor.getLong(10);
             return note;
         }
     }
@@ -140,13 +160,17 @@ final class NoteStore extends SQLiteOpenHelper {
     void forEachNote(NoteConsumer consumer) throws Exception {
         try (Cursor cursor = getReadableDatabase().query("notes",
                 new String[]{"_id", "title", "body", "is_ink", "ink_json", "updated", "spans",
-                        "mindmap"},
+                        "mindmap", "created", "hidden", "deleted", "pinned"},
                 null, null, null, null, "updated DESC, _id DESC")) {
             while (cursor.moveToNext()) {
                 Note note = new Note(cursor.getLong(0), cursor.getString(1),
                         cursor.getString(2), cursor.getInt(3) != 0,
                         cursor.getString(4), cursor.getLong(5), cursor.getString(6));
                 note.mindmap = cursor.getInt(7) != 0;
+                note.created = cursor.getLong(8);
+                note.hidden = cursor.getInt(9) != 0;
+                note.deleted = cursor.getLong(10);
+                note.pinned = cursor.getInt(11) != 0;
                 consumer.accept(note);
             }
         }
@@ -159,10 +183,11 @@ final class NoteStore extends SQLiteOpenHelper {
     }
 
     /** Keeps an imported note's original date. */
-    void setUpdated(long id, long when) {
+    void setImportDates(long id, long created, long when) {
         if (when <= 0) return;
         ContentValues values = new ContentValues();
         values.put("updated", when);
+        values.put("created", created > 0 ? created : when);
         update(id, values);
     }
 
@@ -212,14 +237,49 @@ final class NoteStore extends SQLiteOpenHelper {
         update(id, values);
     }
 
+    void applyLibraryAction(LibrarySelection.Action action, List<Long> ids, long folder,
+            boolean includePrivate) {
+        SQLiteDatabase db = getWritableDatabase();
+        boolean trash = action == LibrarySelection.Action.RESTORE || action == LibrarySelection.Action.DELETE;
+        String where = "_id=? AND deleted " + (trash ? "!= 0" : "= 0")
+                + (includePrivate ? "" : " AND hidden = 0");
+        ContentValues values = new ContentValues();
+        switch (action) {
+            case PIN: case UNPIN: values.put("pinned", action == LibrarySelection.Action.PIN ? 1 : 0); break;
+            case HIDE: case UNHIDE:
+                values.put("hidden", action == LibrarySelection.Action.HIDE ? 1 : 0);
+                values.put("pinned", 0);
+                break;
+            case MOVE: values.put("folder_id", folder); break;
+            case TRASH:
+                values.put("deleted", System.currentTimeMillis());
+                values.put("pinned", 0);
+                break;
+            case RESTORE: values.put("deleted", 0); break;
+            case DELETE: break;
+        }
+        db.beginTransaction();
+        try {
+            for (long id : ids) {
+                String[] args = {Long.toString(id)};
+                if (action == LibrarySelection.Action.DELETE) db.delete("notes", where, args);
+                else db.update("notes", values, where, args);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     void restore(long id) {
         ContentValues values = new ContentValues();
         values.put("deleted", 0);
         update(id, values);
     }
 
-    void emptyTrash() {
-        getWritableDatabase().delete("notes", "deleted != 0", null);
+    void emptyTrash(boolean includePrivate) {
+        getWritableDatabase().delete("notes", includePrivate ? "deleted != 0"
+                : "deleted != 0 AND hidden = 0", null);
     }
 
     /** Deletes notes that have been in the trash for more than 30 days. */
@@ -288,6 +348,10 @@ final class NoteStore extends SQLiteOpenHelper {
                 values.put("is_ink", note.ink ? 1 : 0);
                 values.put("ink_json", note.inkJson);
                 values.put("updated", note.updated);
+                values.put("created", note.created);
+                values.put("hidden", note.hidden ? 1 : 0);
+                values.put("deleted", note.deleted);
+                values.put("pinned", note.pinned ? 1 : 0);
                 values.put("spans", note.spans);
                 values.put("mindmap", note.mindmap ? 1 : 0);
                 db.insertOrThrow("notes", null, values);
@@ -314,6 +378,10 @@ final class NoteStore extends SQLiteOpenHelper {
         final String inkJson;
         final long updated;
         final String spans;
+        long created;
+        boolean hidden;
+        long deleted;
+        boolean pinned;
         boolean mindmap;
         long remindAt;
 
@@ -323,6 +391,7 @@ final class NoteStore extends SQLiteOpenHelper {
 
         Note(long id, String title, String body, boolean ink, String inkJson, long updated,
                 String spans) {
+            this.created = updated;
             this.spans = spans == null ? "" : spans;
             this.id = id;
             this.title = title;

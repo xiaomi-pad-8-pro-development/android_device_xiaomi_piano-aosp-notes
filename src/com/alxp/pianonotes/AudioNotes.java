@@ -26,7 +26,7 @@ final class AudioNotes {
     private AudioNotes() {}
 
     /** Records until Stop; hands the new file name to {@code done}. */
-    static void record(Activity activity, Consumer<String> done) {
+    static Runnable record(Activity activity, Consumer<String> done) {
         String name = Attachments.newName("m4a");
         File file = Attachments.file(activity, name);
         MediaRecorder recorder = android.os.Build.VERSION.SDK_INT >= 31
@@ -45,9 +45,9 @@ final class AudioNotes {
             file.delete();
             Toast.makeText(activity, "Could not start recording: " + failure.getMessage(),
                     Toast.LENGTH_LONG).show();
-            return;
+            return null;
         }
-        long started = SystemClock.elapsedRealtime();
+        RecordingClock elapsed = new RecordingClock();
         List<Long> marks = new ArrayList<>();
         Handler handler = new Handler(Looper.getMainLooper());
 
@@ -59,13 +59,31 @@ final class AudioNotes {
         MaterialButton bookmark = new MaterialButton(activity);
         bookmark.setText("Bookmark");
         bookmark.setOnClickListener(v -> {
-            marks.add(SystemClock.elapsedRealtime() - started);
+            marks.add(elapsed.duration());
             markCount.setText(marks.size() == 1 ? "1 bookmark" : marks.size() + " bookmarks");
         });
         box.addView(bookmark);
+        MaterialButton pause = new MaterialButton(activity);
+        pause.setText("Pause recording");
+        pause.setOnClickListener(v -> {
+            try {
+                if (elapsed.paused()) {
+                    recorder.resume();
+                    elapsed.resume();
+                } else {
+                    recorder.pause();
+                    elapsed.pause();
+                }
+                pause.setText(elapsed.paused() ? "Resume recording" : "Pause recording");
+                bookmark.setEnabled(!elapsed.paused());
+            } catch (RuntimeException failure) {
+                Toast.makeText(activity, "Could not change recording state.", Toast.LENGTH_SHORT).show();
+            }
+        });
+        box.addView(pause);
         Runnable tick = new Runnable() {
             @Override public void run() {
-                clock.setText(Attachments.time(SystemClock.elapsedRealtime() - started));
+                clock.setText(Attachments.time(elapsed.duration()));
                 handler.postDelayed(this, 500);
             }
         };
@@ -92,16 +110,40 @@ final class AudioNotes {
             }
             done.accept(name);
         };
-        new MaterialAlertDialogBuilder(activity)
+        androidx.appcompat.app.AlertDialog dialog = new MaterialAlertDialogBuilder(activity)
                 .setTitle("Recording")
                 .setView(box)
                 .setCancelable(false)
                 .setPositiveButton("Stop", (d, w) -> stop.run())
                 .show();
+        return () -> {
+            stop.run();
+            dialog.dismiss();
+        };
+    }
+
+    private static final class RecordingClock {
+        private long started = SystemClock.elapsedRealtime();
+        private long recorded;
+
+        boolean paused() { return started < 0; }
+
+        long duration() {
+            return paused() ? recorded : recorded + SystemClock.elapsedRealtime() - started;
+        }
+
+        void pause() {
+            recorded = duration();
+            started = -1;
+        }
+
+        void resume() {
+            started = SystemClock.elapsedRealtime();
+        }
     }
 
     /** Plays a recording with a seek bar and its bookmarks. */
-    static void play(Activity activity, String name) {
+    static Runnable play(Activity activity, String name) {
         File file = Attachments.file(activity, name);
         MediaPlayer player = new MediaPlayer();
         try {
@@ -110,7 +152,7 @@ final class AudioNotes {
         } catch (IOException | RuntimeException failure) {
             player.release();
             Toast.makeText(activity, "This recording cannot be played.", Toast.LENGTH_LONG).show();
-            return;
+            return null;
         }
         Handler handler = new Handler(Looper.getMainLooper());
         LinearLayout box = column(activity);
@@ -128,11 +170,29 @@ final class AudioNotes {
         box.addView(seek, new LinearLayout.LayoutParams(-1, -2));
         MaterialButton playPause = new MaterialButton(activity);
         playPause.setText("Play");
+        float[] speeds = {0.75f, 1f, 1.25f, 1.5f, 2f};
+        String[] labels = {"0.75×", "1×", "1.25×", "1.5×", "2×"};
+        int[] selected = {1};
+        Runnable play = () -> {
+            player.start();
+            player.setPlaybackParams(player.getPlaybackParams().setSpeed(speeds[selected[0]]));
+            playPause.setText("Pause");
+        };
         playPause.setOnClickListener(v -> {
-            if (player.isPlaying()) player.pause(); else player.start();
+            if (player.isPlaying()) player.pause(); else play.run();
             playPause.setText(player.isPlaying() ? "Pause" : "Play");
         });
         box.addView(playPause);
+        MaterialButton speed = new MaterialButton(activity);
+        speed.setText("Speed · 1×");
+        speed.setOnClickListener(v -> {
+            selected[0] = (selected[0] + 1) % speeds.length;
+            speed.setText("Speed · " + labels[selected[0]]);
+            if (player.isPlaying()) {
+                player.setPlaybackParams(player.getPlaybackParams().setSpeed(speeds[selected[0]]));
+            }
+        });
+        box.addView(speed);
         player.setOnCompletionListener(p -> playPause.setText("Play"));
 
         List<Long> marks = Attachments.bookmarks(activity, name);
@@ -144,7 +204,7 @@ final class AudioNotes {
             jump.setText((i + 1) + "  ·  " + Attachments.time(mark));
             jump.setOnClickListener(v -> {
                 player.seekTo((int) mark);
-                if (!player.isPlaying()) player.start();
+                if (!player.isPlaying()) play.run();
                 playPause.setText("Pause");
             });
             box.addView(jump);
@@ -158,15 +218,18 @@ final class AudioNotes {
             }
         };
         handler.post(tick);
-        new MaterialAlertDialogBuilder(activity)
+        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+        scroll.addView(box);
+        androidx.appcompat.app.AlertDialog dialog = new MaterialAlertDialogBuilder(activity)
                 .setTitle("Recording")
-                .setView(box)
+                .setView(scroll)
                 .setPositiveButton("Close", null)
                 .setOnDismissListener(d -> {
                     handler.removeCallbacks(tick);
                     player.release();
                 })
                 .show();
+        return dialog::dismiss;
     }
 
     private static LinearLayout column(Activity activity) {

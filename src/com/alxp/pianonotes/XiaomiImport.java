@@ -146,12 +146,14 @@ final class XiaomiImport {
         boolean hasContentType = hasColumn(db, "note", "note_content_type");
         boolean hasStick = hasColumn(db, "note", "stick_date");
         boolean hasDeletion = hasColumn(db, "note", "deletion_tag");
+        boolean hasCreated = hasColumn(db, "note", "created_date");
         String query = "SELECT n._id, n.parent_id, n.alert_date, n.modified_date, n.snippet, "
                 + (hasTitle ? "n.title" : "''") + ", "
                 + (hasContentType ? "n.note_content_type, n.mind_content_plain_text" : "'common', ''")
                 + ", " + (hasStick ? "n.stick_date" : "0")
                 + ", (SELECT content FROM data d WHERE d.note_id = n._id "
-                + "AND d.mime_type LIKE '%text_note' ORDER BY d._id LIMIT 1) "
+                + "AND d.mime_type LIKE '%text_note' ORDER BY d._id LIMIT 1), "
+                + (hasCreated ? "n.created_date " : "n.modified_date ")
                 + "FROM note n WHERE n.type = " + TYPE_NOTE
                 + (hasDeletion ? " AND n.deletion_tag = 0" : "")
                 + " AND n.parent_id != " + TRASH_FOLDER;
@@ -183,7 +185,7 @@ final class XiaomiImport {
                     // Boot rescheduling only runs after a reboot; arm it now.
                     Reminders.schedule(context, id, alert);
                 }
-                store.setUpdated(id, cursor.getLong(3));
+                store.setImportDates(id, cursor.getLong(10), cursor.getLong(3));
                 result.notes++;
             }
         }
@@ -229,7 +231,7 @@ final class XiaomiImport {
                         String style = styleFor(name);
                         int start = (int) entry[1];
                         if (style != null && start < out.length()) {
-                            RichText.toggle(out, style, start, out.length());
+                            RichText.set(out, style, start, out.length(), true);
                         }
                         break;
                     }
@@ -277,12 +279,14 @@ final class XiaomiImport {
     private static String styleFor(String tag) {
         switch (tag) {
             case "b": return RichText.BOLD;
+            case "i": return RichText.ITALIC;
+            case "code": return RichText.CODE;
             case "u": return RichText.UNDERLINE;
             case "delete": return RichText.STRIKE;
             case "background": return RichText.HIGHLIGHT;
             case "size": return RichText.HEADING_1;
             case "mid-size": return RichText.HEADING_2;
-            case "h3-size": return RichText.HEADING_2;
+            case "h3-size": return RichText.HEADINGS[2];
             default: return null;
         }
     }

@@ -24,8 +24,8 @@ final class NotesTransfer {
     private static final String FORMAT = "org.lineageos.pianonotes.backup";
     private static final String MANIFEST_ENTRY = "manifest.json";
     private static final String NOTES_ENTRY = "notes.ndjson";
-    private static final int VERSION = 3;
-    /** Version 3 adds mind maps and the attachments folder. */
+    private static final int VERSION = 5;
+    /** Version 5 preserves private and trash flags; older archives remain readable. */
     private static final int OLDEST_VERSION = 2;
     private static final String ATTACHMENT_PREFIX = "attachments/";
     private static final long MAX_ATTACHMENT_BYTES = 512L * 1024 * 1024;
@@ -152,6 +152,10 @@ final class NotesTransfer {
         item.put("ink", note.ink);
         item.put("ink_json", note.inkJson);
         item.put("updated", note.updated);
+        item.put("created", note.created);
+        item.put("hidden", note.hidden);
+        item.put("pinned", note.pinned);
+        item.put("deleted", note.deleted);
         item.put("spans", note.spans);
         if (note.mindmap) item.put("mindmap", true);
         return item;
@@ -174,6 +178,11 @@ final class NotesTransfer {
         NoteStore.Note note = new NoteStore.Note(-1, title, body, ink, inkJson, updated,
                 item.optString("spans", ""));
         note.mindmap = mindmap;
+        note.created = item.optLong("created", updated);
+        note.hidden = item.optBoolean("hidden", false);
+        note.pinned = item.optBoolean("pinned", false);
+        note.deleted = item.optLong("deleted", 0);
+        if (note.created < 0 || note.deleted < 0) throw new IOException("Invalid note date.");
         return note;
     }
 
@@ -191,30 +200,33 @@ final class NotesTransfer {
     }
 
     private static void validateInk(String json) throws IOException, JSONException {
-        org.json.JSONArray strokes = new org.json.JSONArray(json);
-        if (strokes.length() > MAX_STROKES_PER_NOTE) {
-            throw new IOException("The backup contains too many ink strokes.");
-        }
         int pointCount = 0;
-        for (int i = 0; i < strokes.length(); i++) {
-            // Strokes are point arrays, or objects with the pen and its points.
-            Object stroke = strokes.get(i);
-            org.json.JSONArray points = stroke instanceof JSONObject
-                    ? ((JSONObject) stroke).getJSONArray("pts") : strokes.getJSONArray(i);
-            pointCount += points.length();
-            if (pointCount > MAX_POINTS_PER_NOTE) {
-                throw new IOException("The backup contains too many ink points.");
-            }
-            for (int j = 0; j < points.length(); j++) {
-                JSONObject point = points.getJSONObject(j);
-                double x = point.getDouble("x");
-                double y = point.getDouble("y");
-                double pressure = point.getDouble("p");
-                if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(pressure)
-                        || x < 0 || x > InkView.PAGE_WIDTH
-                        || y < 0 || y > InkView.PAGE_HEIGHT
-                        || pressure < 0) {
-                    throw new IOException("The backup contains invalid ink data.");
+        int strokeCount = 0;
+        for (org.json.JSONArray strokes : InkDocument.read(json)) {
+            strokeCount += strokes.length();
+            if (strokeCount > MAX_STROKES_PER_NOTE)
+                throw new IOException("The backup contains too many ink strokes.");
+            for (int i = 0; i < strokes.length(); i++) {
+                // Strokes are point arrays, or objects with the pen and its points.
+                Object stroke = strokes.get(i);
+                InkView.Stroke.fromJson(stroke);
+                org.json.JSONArray points = stroke instanceof JSONObject
+                        ? ((JSONObject) stroke).getJSONArray("pts") : strokes.getJSONArray(i);
+                pointCount += points.length();
+                if (pointCount > MAX_POINTS_PER_NOTE) {
+                    throw new IOException("The backup contains too many ink points.");
+                }
+                for (int j = 0; j < points.length(); j++) {
+                    JSONObject point = points.getJSONObject(j);
+                    double x = point.getDouble("x");
+                    double y = point.getDouble("y");
+                    double pressure = point.getDouble("p");
+                    if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(pressure)
+                            || x < 0 || x > InkView.PAGE_WIDTH
+                            || y < 0 || y > InkView.PAGE_HEIGHT
+                            || pressure < 0) {
+                        throw new IOException("The backup contains invalid ink data.");
+                    }
                 }
             }
         }

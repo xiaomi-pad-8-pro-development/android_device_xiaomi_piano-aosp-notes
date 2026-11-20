@@ -53,6 +53,8 @@ public final class NotesActivity extends Activity {
     private static final int REQUEST_CAMERA = 13;
     private static final int REQUEST_XIAOMI = 14;
     private static final int REQUEST_SHARE = 15;
+    private static final int REQUEST_PDF = 17;
+    private static final int MENU_PDF = 30;
     private static final int REQUEST_UNLOCK = 16;
     private static final int REQUEST_AUDIO_PERMISSION = 20;
     private static final int MENU_REMIND = 20;
@@ -82,12 +84,17 @@ public final class NotesActivity extends Activity {
     private static final String FOLDER_PREFIX = "folder:";
     private static final String FILTER_UNCATEGORIZED = FOLDER_PREFIX + "0";
     private static final int MENU_VIEW = 10;
+    private static final int MENU_SORT = 25;
+    private LibrarySelection librarySelection;
+    private long pendingPrivateId = -1;
+    private long stoppedPrivateId = -1;
+    private int privateResultRequest;
+    private Intent privateResult;
     private NoteStore store;
     private LinearLayout root;
     private FrameLayout screen;
     /** Where the editor is built: the whole screen, or the right pane on a tablet. */
     private LinearLayout editorHost;
-    private LinearLayout editorPane;
     private MaterialToolbar toolbar;
     private long noteId = -1;
     private EditText title;
@@ -108,6 +115,7 @@ public final class NotesActivity extends Activity {
     private boolean tasksTab;
     private boolean showDoneTasks = true;
     private Handler autosaveHandler;
+    private Runnable closeAudio;
     private String lastSavedTitle = "";
     private String lastSavedBody = "";
     private final Runnable textAutosave = () -> runTextAutosave();
@@ -167,6 +175,8 @@ public final class NotesActivity extends Activity {
             if (note != null) openNote(note);
             else if (restoredDrawing) editInk(null);
             else edit(null);
+            if (ink != null) ink.showPage(Math.min(state.getInt("ink_page", 0),
+                    ink.pageCount() - 1));
         } else if (tasksTab) {
             showTasks();
         } else {
@@ -176,14 +186,35 @@ public final class NotesActivity extends Activity {
     }
 
     @Override protected void onNewIntent(Intent intent) {
+        finishAudio();
         super.onNewIntent(intent);
         setIntent(intent);
         handleIntent(intent);
     }
 
-    /** Opens what a reminder or widget asked for. */
+    /** Handles launches from the Sharesheet, launcher, reminders and widgets. */
     private void handleIntent(Intent intent) {
         if (intent == null || store == null) return;
+        String action = intent.getAction();
+        if (Intent.ACTION_SEND.equals(action)) {
+            receiveShare(intent);
+            return;
+        }
+        if ("android.intent.action.CREATE_NOTE".equals(action)
+                || "com.alxp.pianonotes.CREATE_INK".equals(action)
+                || "com.alxp.pianonotes.CREATE_MIND_MAP".equals(action)
+                || "com.alxp.pianonotes.CREATE_TASK".equals(action)) {
+            if (!requireTransferIdle()) return;
+            saveCurrent();
+            activeFilter = "All";
+            if ("com.alxp.pianonotes.CREATE_INK".equals(action)) editInk(null);
+            else if ("com.alxp.pianonotes.CREATE_MIND_MAP".equals(action)) editMindMap(null);
+            else if ("com.alxp.pianonotes.CREATE_TASK".equals(action)) {
+                showTasks();
+                editTask(null);
+            } else edit(null);
+            return;
+        }
         long id = intent.getLongExtra(Reminders.EXTRA_NOTE, -1);
         if (id >= 0) {
             saveCurrent();
@@ -202,7 +233,54 @@ public final class NotesActivity extends Activity {
         }
     }
 
+    private void receiveShare(Intent intent) {
+        if (!requireTransferIdle()) return;
+        String type = intent.getType();
+        boolean picture = type != null && type.startsWith("image/");
+        if (!picture && !"text/plain".equals(type)) return;
+        CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        Uri image = null;
+        if (picture) {
+            Object stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream instanceof Uri) image = (Uri) stream;
+            if (image == null && intent.getClipData() != null
+                    && intent.getClipData().getItemCount() > 0) {
+                image = intent.getClipData().getItemAt(0).getUri();
+            }
+            if (image == null || !"content".equals(image.getScheme())
+                    || checkUriPermission(image, android.os.Process.myPid(),
+                            android.os.Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "The shared picture is unavailable.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        } else if (shared == null || shared.length() == 0) return;
+
+        saveCurrent();
+        activeFilter = "All";
+        edit(null);
+        String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        if (subject != null) title.setText(subject);
+        if (shared != null) {
+            body.setText(shared.toString());
+            body.setSelection(body.length());
+        }
+        if (image != null) insertImage(image);
+        saveCurrent();
+    }
+
     private void openNote(NoteStore.Note note) {
+        if (note.deleted != 0) {
+            showList();
+            return;
+        }
+        if (note.hidden && !hiddenUnlocked) {
+            showList();
+            pendingPrivateId = note.id;
+            unlockHidden();
+            return;
+        }
+        if (note.hidden) activeFilter = FILTER_HIDDEN;
         if (note.mindmap) editMindMap(note);
         else if (note.ink) editInk(note);
         else edit(note);
@@ -215,6 +293,7 @@ public final class NotesActivity extends Activity {
         state.putBoolean(STATE_EDITOR, title != null);
         state.putLong(STATE_NOTE_ID, noteId);
         state.putBoolean(STATE_DRAWING, drawing);
+        if (ink != null) state.putInt("ink_page", ink.currentPage());
         state.putInt(STATE_LIST_SCROLL, noteListScroll == null
                 ? listScrollY : noteListScroll.getScrollY());
         state.putString(STATE_FILTER, activeFilter);
@@ -223,7 +302,16 @@ public final class NotesActivity extends Activity {
         super.onSaveInstanceState(state);
     }
 
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (ink != null && ink.handleStylusKey(event)) return true;
+        return super.dispatchKeyEvent(event);
+    }
+
     private void base(String heading) {
+        if (librarySelection != null) {
+            librarySelection.close();
+            librarySelection = null;
+        }
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(materialColor(
@@ -232,11 +320,10 @@ public final class NotesActivity extends Activity {
         screen.addView(root, new FrameLayout.LayoutParams(-1, -1));
         setContentView(screen);
         editorHost = root;
-        editorPane = null;
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, windowInsets) -> {
             Insets bars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars()
-                    | WindowInsetsCompat.Type.displayCutout());
+                    | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
             view.setPadding(dp(24) + bars.left, dp(8) + bars.top,
                     dp(24) + bars.right, dp(12) + bars.bottom);
             return windowInsets;
@@ -258,12 +345,13 @@ public final class NotesActivity extends Activity {
         drawing = false;
         tasksTab = false;
         mindMap = null;
+        if (FILTER_HIDDEN.equals(activeFilter) && !hiddenUnlocked) activeFilter = "All";
         base("Notes");
+        librarySelection = new LibrarySelection(this, this::onLibraryAction);
         root.addView(tabSwitch(false), tabSwitchParams());
-        List<NoteStore.NoteSummary> notes = store.listSummaries();
-        int live = 0;
-        for (NoteStore.NoteSummary note : notes) if (!note.deleted) live++;
-        toolbar.setSubtitle(live == 1 ? "1 note" : live + " notes");
+        int sort = getPreferences(MODE_PRIVATE).getInt("library_sort", 0);
+        List<NoteStore.NoteSummary> notes = store.listSummaries(searchQuery, sort >= 2, sort % 2 != 0);
+        toolbar.getMenu().add(0, MENU_SORT, 4, "Sort notes");
         toolbar.getMenu().add(0, MENU_EXPORT, 0, "Export backup")
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
         toolbar.getMenu().add(0, MENU_IMPORT, 1, "Import backup")
@@ -283,6 +371,7 @@ public final class NotesActivity extends Activity {
         }
         toolbar.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == MENU_EMPTY_TRASH) confirmEmptyTrash();
+            else if (item.getItemId() == MENU_SORT) showSortDialog(sort);
             else if (item.getItemId() == MENU_VIEW) {
                 getPreferences(MODE_PRIVATE).edit().putBoolean("grid", !gridView()).apply();
                 showList();
@@ -298,7 +387,41 @@ public final class NotesActivity extends Activity {
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(0, dp(12), 0, dp(24));
+        content.setPadding(0, dp(12), 0, dp(100));
+        TextInputLayout searchLayout = new TextInputLayout(this);
+        searchLayout.setHint("Search notes");
+        searchLayout.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        searchLayout.setBoxCornerRadii(dp(24), dp(24), dp(24), dp(24));
+        TextInputEditText search = new TextInputEditText(this);
+        search.setSingleLine(true);
+        search.setText(searchQuery);
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        search.setInputType(InputType.TYPE_CLASS_TEXT);
+        search.setOnEditorActionListener((view, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                    && (event == null || event.getKeyCode() != android.view.KeyEvent.KEYCODE_ENTER
+                    || event.getAction() != android.view.KeyEvent.ACTION_DOWN)) return false;
+            searchQuery = search.getText().toString().trim();
+            listScrollY = 0;
+            android.view.inputmethod.InputMethodManager keyboard =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (keyboard != null) keyboard.hideSoftInputFromWindow(search.getWindowToken(), 0);
+            showList();
+            return true;
+        });
+        searchLayout.addView(search, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(-1, -2);
+        searchLp.setMargins(dp(4), 0, dp(4), dp(12));
+        content.addView(searchLayout, searchLp);
+        if (!searchQuery.isEmpty()) {
+            MaterialButton clearSearch = button("Clear search");
+            clearSearch.setOnClickListener(v -> {
+                searchQuery = "";
+                showList();
+            });
+            content.addView(clearSearch, new LinearLayout.LayoutParams(-2, dp(44)));
+        }
+
 
         com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton fab =
                 new com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton(this);
@@ -336,26 +459,57 @@ public final class NotesActivity extends Activity {
         if (activeFilter.startsWith(FOLDER_PREFIX) && !categories.contains(activeFilter)) {
             activeFilter = "All";
         }
+        boolean folderHeadingAdded = false;
+        int manageSectionIndex = -1;
         for (String category : categories) {
+            if (wide && !folderHeadingAdded && category.startsWith(FOLDER_PREFIX)) {
+                TextView headingView = textView("NOTEBOOKS", 12,
+                        materialColor(com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                Color.GRAY));
+                headingView.setLetterSpacing(.08f);
+                headingView.setPadding(dp(16), dp(24), dp(12), dp(10));
+                chipRow.addView(headingView, new LinearLayout.LayoutParams(-1, -2));
+                folderHeadingAdded = true;
+            }
+            if (wide && category.equals(FILTER_HIDDEN)) {
+                manageSectionIndex = chipRow.getChildCount();
+                TextView utilityHeading = textView("MANAGE", 12,
+                        materialColor(com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                Color.GRAY));
+                utilityHeading.setLetterSpacing(.08f);
+                utilityHeading.setPadding(dp(16), dp(24), dp(12), dp(10));
+                chipRow.addView(utilityHeading, new LinearLayout.LayoutParams(-1, -2));
+            }
             NoteStore.Folder folder = folderFor(folders, category);
             MaterialButton chip = button(folder != null ? folder.name : label(category));
-            if (wide) chip.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            if (wide) {
+                chip.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                chip.setIconResource(folder != null ? R.drawable.ic_folder_24
+                        : category.equals(FILTER_PINNED) ? R.drawable.ic_pin_24
+                        : category.equals(FILTER_TRASH) ? R.drawable.ic_trash_24
+                        : category.equals(FILTER_HIDDEN) ? R.drawable.ic_lock_24
+                        : category.equals("Handwriting") ? R.drawable.ic_draw_24
+                        : R.drawable.ic_notes_24);
+                chip.setIconSize(dp(22));
+                chip.setIconPadding(dp(16));
+            }
             if (folder != null) {
                 chip.setOnLongClickListener(v -> { editFolder(folder); return true; });
             }
             chip.setCheckable(true);
             chip.setChecked(activeFilter.equals(category));
-            chip.setCornerRadius(dp(22));
+            chip.setCornerRadius(dp(wide ? 14 : 22));
             chip.setStrokeWidth(0);
             chip.setBackgroundTintList(ColorStateList.valueOf(activeFilter.equals(category)
                     ? materialColor(com.google.android.material.R.attr.colorPrimaryContainer,
                             0xffe8e1f2)
+                    : wide ? Color.TRANSPARENT
                     : materialColor(com.google.android.material.R.attr.colorSurfaceContainerHigh,
                             0xffece8f0)));
             chip.setTextColor(materialColor(activeFilter.equals(category)
                     ? com.google.android.material.R.attr.colorOnPrimaryContainer
                     : com.google.android.material.R.attr.colorOnSurfaceVariant, 0xff544575));
-            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(wide ? -1 : -2, dp(44));
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(wide ? -1 : -2, dp(wide ? 48 : 44));
             if (wide) chipLp.setMargins(0, dp(2), dp(12), dp(2));
             else chipLp.setMargins(dp(4), dp(14), dp(6), dp(2));
             chipRow.addView(chip, chipLp);
@@ -364,40 +518,41 @@ public final class NotesActivity extends Activity {
                     unlockHidden();
                     return;
                 }
+                listScrollY = 0;
                 activeFilter = category;
                 showList();
             });
         }
-        MaterialButton newFolder = button(wide ? "+ New folder" : "+ Folder");
+        MaterialButton newFolder = button(wide ? "New notebook" : "+ Folder");
         newFolder.setCornerRadius(dp(22));
         setTonalButton(newFolder);
         LinearLayout.LayoutParams newFolderLp = new LinearLayout.LayoutParams(wide ? -1 : -2, dp(44));
         if (wide) newFolderLp.setMargins(0, dp(10), dp(12), dp(2));
         else newFolderLp.setMargins(dp(4), dp(14), dp(6), dp(2));
-        chipRow.addView(newFolder, newFolderLp);
+        chipRow.addView(newFolder, wide ? manageSectionIndex : -1, newFolderLp);
         newFolder.setOnClickListener(v -> editFolder(null));
         ScrollView scroll = new ScrollView(this);
         noteListScroll = scroll;
         scroll.setClipToPadding(false);
         FrameLayout frame = new FrameLayout(this);
         if (wide) {
-            // Folders | note list | open note, like Xiaomi Notes on a tablet.
+            // Keep folders beside the library; notes open on a dedicated page.
             LinearLayout panes = new LinearLayout(this);
             panes.setOrientation(LinearLayout.HORIZONTAL);
             root.addView(panes, new LinearLayout.LayoutParams(-1, 0, 1));
             ScrollView sidebar = new ScrollView(this);
+            sidebar.setFillViewport(true);
+            sidebar.setClipToPadding(false);
+            sidebar.setPadding(dp(12), dp(8), 0, dp(16));
+            android.graphics.drawable.GradientDrawable sidebarSurface =
+                    new android.graphics.drawable.GradientDrawable();
+            sidebarSurface.setCornerRadius(dp(24));
+            sidebarSurface.setColor(materialColor(
+                    com.google.android.material.R.attr.colorSurfaceContainerLow, 0xfff1edf5));
+            sidebar.setBackground(sidebarSurface);
             sidebar.addView(chipRow, new ScrollView.LayoutParams(-1, -2));
             panes.addView(sidebar, new LinearLayout.LayoutParams(dp(240), -1));
             panes.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1));
-            editorPane = new LinearLayout(this);
-            editorPane.setOrientation(LinearLayout.VERTICAL);
-            editorPane.setPadding(dp(16), 0, 0, 0);
-            panes.addView(editorPane, new LinearLayout.LayoutParams(0, -1, 1.4f));
-            TextView placeholder = textView("Select a note, or tap New note", 16,
-                    materialColor(com.google.android.material.R.attr.colorOnSurfaceVariant,
-                            Color.GRAY));
-            placeholder.setGravity(Gravity.CENTER);
-            editorPane.addView(placeholder, new LinearLayout.LayoutParams(-1, -1));
         } else {
             filters.addView(chipRow);
             content.addView(filters, new LinearLayout.LayoutParams(-1, -2));
@@ -410,6 +565,7 @@ public final class NotesActivity extends Activity {
 
         List<NoteStore.NoteSummary> visibleNotes = new ArrayList<>();
         for (NoteStore.NoteSummary note : notes) {
+            if (note.hidden && !hiddenUnlocked) continue;
             if (activeFilter.equals(FILTER_TRASH) != note.deleted) continue;
             if (!note.deleted && activeFilter.equals(FILTER_HIDDEN) != note.hidden) continue;
             if (activeFilter.equals(FILTER_PINNED) && !note.pinned) continue;
@@ -417,13 +573,16 @@ public final class NotesActivity extends Activity {
                     && note.folderId != currentFolder()) continue;
             if (activeFilter.equals("Text") && note.ink) continue;
             if (activeFilter.equals("Handwriting") && !note.ink) continue;
-            String haystack = (note.title + " " + note.preview).toLowerCase(java.util.Locale.ROOT);
-            if (!searchQuery.isEmpty() && !haystack.contains(searchQuery.toLowerCase(
-                    java.util.Locale.ROOT))) continue;
             visibleNotes.add(note);
         }
+        toolbar.setSubtitle(visibleNotes.size() == 1 ? "1 note" : visibleNotes.size() + " notes");
+        NoteStore.Folder selectedFolder = folderFor(folders, activeFilter);
         String sectionName = activeFilter.equals(FILTER_TRASH)
-                ? "TRASH · DELETED AFTER 30 DAYS" : "RECENT NOTES";
+                ? "TRASH · DELETED AFTER 30 DAYS"
+                : selectedFolder != null ? selectedFolder.name
+                : activeFilter.equals("All") ? "RECENT NOTES" : label(activeFilter);
+        if (activeFilter.equals("All") && sort != 0) sectionName = "ALL NOTES";
+        if (!searchQuery.isEmpty()) sectionName = "Search results · " + sectionName;
         if (visibleNotes.isEmpty()) {
             TextView section = textView(sectionName, 12,
                     materialColor(com.google.android.material.R.attr.colorOnSurfaceVariant,
@@ -437,21 +596,12 @@ public final class NotesActivity extends Activity {
             empty.setOrientation(LinearLayout.VERTICAL);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(24), dp(44), dp(24), dp(44));
-            TextView sparkle = textView("✦", 42,
-                    materialColor(androidx.appcompat.R.attr.colorPrimary, Color.GRAY));
-            sparkle.setGravity(Gravity.CENTER);
-            empty.addView(sparkle, new LinearLayout.LayoutParams(-1, -2));
-            TextView emptyTitle = textView("Your next idea starts here", 20,
-                    materialColor(com.google.android.material.R.attr.colorOnSurface,
+            TextView emptyTitle = textView(searchQuery.isEmpty() ? "No notes" : "No matching notes",
+                    20, materialColor(com.google.android.material.R.attr.colorOnSurface,
                             Color.DKGRAY));
             emptyTitle.setGravity(Gravity.CENTER);
             emptyTitle.setPadding(0, dp(12), 0, dp(4));
             empty.addView(emptyTitle, new LinearLayout.LayoutParams(-1, -2));
-            TextView emptyHint = textView("Write a quick thought or start a page with your pen.",
-                    14, materialColor(com.google.android.material.R.attr.colorOnSurfaceVariant,
-                            Color.GRAY));
-            emptyHint.setGravity(Gravity.CENTER);
-            empty.addView(emptyHint, new LinearLayout.LayoutParams(-1, -2));
             emptyCard.addView(empty);
             content.addView(emptyCard, new LinearLayout.LayoutParams(-1, -2));
         } else {
@@ -463,7 +613,7 @@ public final class NotesActivity extends Activity {
             content.addView(section, new LinearLayout.LayoutParams(-1, -2));
 
             int widthDp = (int) (contentWidth() / getResources().getDisplayMetrics().density);
-            int columns = !gridView() ? 1 : wide ? 2 : widthDp >= 960 ? 3 : widthDp >= 600 ? 2 : 1;
+            int columns = !gridView() ? 1 : wide ? 2 : widthDp >= 960 ? 3 : widthDp >= 320 ? 2 : 1;
             GridLayout grid = new GridLayout(this);
             grid.setColumnCount(columns);
             grid.setUseDefaultMargins(false);
@@ -479,6 +629,19 @@ public final class NotesActivity extends Activity {
             }
         }
         scroll.post(() -> scroll.scrollTo(0, listScrollY));
+    }
+
+    private void showSortDialog(int current) {
+        String[] choices = {"Last edited · newest first", "Last edited · oldest first",
+                "Date created · newest first", "Date created · oldest first"};
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Sort notes")
+                .setSingleChoiceItems(choices, current, (dialog, chosen) -> {
+                    getPreferences(MODE_PRIVATE).edit().putInt("library_sort", chosen).apply();
+                    listScrollY = 0;
+                    dialog.dismiss();
+                    showList();
+                }).show();
     }
 
     private void showSearchDialog() {
@@ -508,32 +671,19 @@ public final class NotesActivity extends Activity {
             case "All": return "All notes";
             case FILTER_UNCATEGORIZED: return "Uncategorized";
             case FILTER_TRASH: return "Recently deleted";
-            case FILTER_HIDDEN: return "🔒 Hidden notes";
+            case FILTER_HIDDEN: return "Hidden notes";
             default: return category;
         }
     }
 
-    /** Clears the screen or the tablet's note pane for the editor. */
+    /** Opens a dedicated page so tablet notes have the full writing area. */
     private void openEditor(String heading) {
-        if (!isWide()) {
-            base(heading);
-            return;
-        }
-        long keep = noteId;
-        boolean keepDrawing = drawing;
-        showList();
-        noteId = keep;
-        drawing = keepDrawing;
-        editorPane.removeAllViews();
-        editorHost = editorPane;
-        toolbar = new MaterialToolbar(this);
-        toolbar.setTitle(heading);
-        toolbar.setBackgroundColor(Color.TRANSPARENT);
-        editorHost.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(64)));
+        stoppedPrivateId = -1;
+        base(heading);
     }
 
     private int editorWidth() {
-        return editorHost == root ? contentWidth() : -1;
+        return -1;
     }
 
     private long currentFolder() {
@@ -609,7 +759,37 @@ public final class NotesActivity extends Activity {
                 .show();
     }
 
+    private void onLibraryAction(LibrarySelection.Action action, List<Long> ids) {
+        if (!requireTransferIdle()) return;
+        rememberListPosition();
+        if (action == LibrarySelection.Action.MOVE) {
+            chooseFolder(folder -> applyLibraryAction(action, ids, folder));
+        } else if (action == LibrarySelection.Action.DELETE) {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("Permanently delete " + ids.size() + " selected?")
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton("Delete", (d, w) -> applyLibraryAction(action, ids, 0))
+                    .show();
+        } else {
+            applyLibraryAction(action, ids, 0);
+        }
+    }
+
+    private void applyLibraryAction(LibrarySelection.Action action, List<Long> ids, long folder) {
+        if (!requireTransferIdle()) return;
+        store.applyLibraryAction(action, ids, folder, hiddenUnlocked);
+        NotesWidget.refresh(this);
+        showList();
+    }
+
     private void chooseFolder(long id, Runnable done) {
+        chooseFolder(folder -> {
+            store.moveToFolder(id, folder);
+            done.run();
+        });
+    }
+
+    private void chooseFolder(java.util.function.LongConsumer chosen) {
         List<NoteStore.Folder> folders = store.listFolders();
         String[] names = new String[folders.size() + 1];
         names[0] = "No folder";
@@ -617,8 +797,7 @@ public final class NotesActivity extends Activity {
         new MaterialAlertDialogBuilder(this)
                 .setTitle("Move to folder")
                 .setItems(names, (d, which) -> {
-                    store.moveToFolder(id, which == 0 ? 0 : folders.get(which - 1).id);
-                    done.run();
+                    chosen.accept(which == 0 ? 0 : folders.get(which - 1).id);
                 })
                 .show();
     }
@@ -629,7 +808,7 @@ public final class NotesActivity extends Activity {
                 .setMessage("Notes in the trash will be permanently deleted.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Empty", (d, which) -> {
-                    store.emptyTrash();
+                    store.emptyTrash(hiddenUnlocked);
                     showList();
                 })
                 .show();
@@ -688,11 +867,7 @@ public final class NotesActivity extends Activity {
         dateLp.topMargin = dp(18);
         details.addView(date, dateLp);
         card.addView(details);
-        card.setOnLongClickListener(v -> {
-            if (requireTransferIdle()) showNoteActions(note);
-            return true;
-        });
-        card.setOnClickListener(v -> {
+        librarySelection.add(note, card, () -> {
             if (!requireTransferIdle()) return;
             saveCurrent();
             if (note.deleted) {
@@ -801,27 +976,75 @@ public final class NotesActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_UNLOCK) {
+            long id = pendingPrivateId;
+            int request = privateResultRequest;
+            Intent result = privateResult;
+            pendingPrivateId = -1;
+            privateResultRequest = 0;
+            privateResult = null;
             if (resultCode == RESULT_OK) {
                 hiddenUnlocked = true;
+                getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
                 activeFilter = FILTER_HIDDEN;
-                showList();
+                NoteStore.Note note = id < 0 ? null : store.get(id);
+                if (note == null || note.deleted != 0) showList();
+                else {
+                    openNote(note);
+                    if (request != 0) handleEditorResult(request, result);
+                }
             }
             return;
         }
-        if (requestCode == REQUEST_CAMERA) {
-            if (resultCode == RESULT_OK && cameraFile != null) {
-                insertImage(androidx.core.content.FileProvider.getUriForFile(this,
-                        "com.alxp.pianonotes.files", cameraFile));
-            }
+        if (requestCode == REQUEST_CAMERA || requestCode == REQUEST_IMAGE
+                || requestCode == REQUEST_SHARE || requestCode == REQUEST_PDF) {
+            if (resultCode != RESULT_OK) return;
+            if (stoppedPrivateId >= 0) {
+                pendingPrivateId = stoppedPrivateId;
+                stoppedPrivateId = -1;
+                privateResultRequest = requestCode;
+                privateResult = data;
+                unlockHidden();
+            } else if (title != null) handleEditorResult(requestCode, data);
             return;
         }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (requestCode == REQUEST_EXPORT) exportTo(uri);
         else if (requestCode == REQUEST_IMPORT) importFrom(uri);
-        else if (requestCode == REQUEST_IMAGE) insertImage(uri);
         else if (requestCode == REQUEST_XIAOMI) importXiaomi(uri);
-        else if (requestCode == REQUEST_SHARE) shareTo(uri);
+    }
+
+    private void handleEditorResult(int requestCode, Intent data) {
+        if (requestCode == REQUEST_CAMERA && cameraFile != null) {
+            insertImage(androidx.core.content.FileProvider.getUriForFile(this,
+                    "com.alxp.pianonotes.files", cameraFile));
+        } else if (data != null && data.getData() != null) {
+            if (requestCode == REQUEST_IMAGE) insertImage(data.getData());
+            if (requestCode == REQUEST_PDF && ink != null) importPdf(data.getData());
+            if (requestCode == REQUEST_SHARE) shareTo(data.getData());
+        }
+    }
+
+    private void importPdf(Uri uri) {
+        if (!requireTransferIdle()) return;
+        InkView target = ink;
+        transferRunning = true;
+        new Thread(() -> {
+            try {
+                java.util.List<String> pages = InkPdf.render(this, uri);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing() || target != ink || !target.importPages(pages)) {
+                        InkPdf.discard(this, pages);
+                        finishTransfer("PDF pages could not be added to this note.", false);
+                    } else {
+                        saveCurrent();
+                        finishTransfer("Added " + pages.size() + " PDF pages.", false);
+                    }
+                });
+            } catch (Exception failure) {
+                runOnUiThread(() -> finishTransfer("Could not import PDF: " + failure.getMessage(), false));
+            }
+        }, "notes-pdf-import").start();
     }
 
     private void exportTo(Uri uri) {
@@ -877,41 +1100,39 @@ public final class NotesActivity extends Activity {
         openEditor(note == null ? "New note" : "Edit note");
         configureEditorToolbar();
 
-        TextView eyebrow = textView("YOUR THOUGHTS, IN ONE PLACE", 12,
-                materialColor(androidx.appcompat.R.attr.colorPrimary, 0xff5e4b8b));
-        eyebrow.setLetterSpacing(.12f);
-        eyebrow.setTypeface(eyebrow.getTypeface(), android.graphics.Typeface.BOLD);
-        eyebrow.setPadding(dp(4), dp(4), dp(4), dp(12));
-        LinearLayout.LayoutParams eyebrowLp = new LinearLayout.LayoutParams(editorWidth(), -2);
-        eyebrowLp.gravity = Gravity.CENTER_HORIZONTAL;
-        editorHost.addView(eyebrow, eyebrowLp);
-
-        title = field("", note == null ? "" : note.title, false);
-        TextInputLayout titleLayout = outlinedField("Title", title);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(editorWidth(), -2);
-        titleLp.gravity = Gravity.CENTER_HORIZONTAL;
-        titleLp.bottomMargin = dp(14);
-        editorHost.addView(titleLayout, titleLp);
+        MaterialCardView paper = card();
+        paper.setRadius(dp(24));
+        paper.setCardBackgroundColor(materialColor(
+                com.google.android.material.R.attr.colorSurfaceContainerLowest, 0xfffffefd));
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(20), dp(12), dp(20), dp(8));
+        paper.addView(page, new FrameLayout.LayoutParams(-1, -1));
+        title = field("Title", note == null ? "" : note.title, false);
+        title.setTextSize(26);
+        title.setBackgroundColor(Color.TRANSPARENT);
+        title.setPadding(dp(4), dp(8), dp(4), dp(8));
+        page.addView(title, new LinearLayout.LayoutParams(-1, -2));
 
         body = field("Start writing…", note == null ? "" : note.body, true);
-        body.setMinLines(10);
-        body.setPadding(dp(22), dp(24), dp(22), dp(24));
+        body.setPadding(dp(4), dp(4), dp(4), dp(12));
         body.setBackgroundColor(Color.TRANSPARENT);
         body.setHintTextColor(materialColor(
                 com.google.android.material.R.attr.colorOnSurfaceVariant, 0xff686570));
-        MaterialCardView paper = card();
-        paper.setRadius(dp(30));
-        paper.setCardBackgroundColor(materialColor(
-                com.google.android.material.R.attr.colorSurfaceContainerLowest, 0xfffffefd));
-        paper.addView(body, new FrameLayout.LayoutParams(-1, -1));
+        page.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout.LayoutParams paperLp = new LinearLayout.LayoutParams(editorWidth(), 0, 1);
         paperLp.gravity = Gravity.CENTER_HORIZONTAL;
         editorHost.addView(paper, paperLp);
         if (note != null) RichText.apply(body.getText(), note.spans);
         Attachments.render(this, body.getText(), attachmentWidth());
+        EditorFormatting formatting = new EditorFormatting(body);
+        EditorHistory history = new EditorHistory(body, formatting,
+                () -> Attachments.render(this, body.getText(), attachmentWidth()));
         body.addTextChangedListener(new ListContinuation());
-        body.setOnTouchListener(this::toggleCheckOnTap);
-        editorHost.addView(formatBar(), editorHost.indexOfChild(paper));
+        body.setOnTouchListener((view, event) -> toggleCheckOnTap(event, history));
+        LinearLayout.LayoutParams formatLp = new LinearLayout.LayoutParams(editorWidth(), -2);
+        formatLp.gravity = Gravity.CENTER_HORIZONTAL;
+        editorHost.addView(formatBar(formatting, history), formatLp);
         lastSavedTitle = title.getText().toString();
         lastSavedBody = bodyState();
     }
@@ -926,33 +1147,73 @@ public final class NotesActivity extends Activity {
         autosaveHandler.postDelayed(textAutosave, 700);
     }
 
-    /** The Xiaomi Notes formatting bar: styles, lists, checklist, indent and divider. */
-    private View formatBar() {
+    private View formatBar(EditorFormatting formatting, EditorHistory history) {
         HorizontalScrollView scroller = new HorizontalScrollView(this);
         scroller.setHorizontalScrollBarEnabled(false);
         LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(0, 0, 0, dp(8));
+        bar.setPadding(0, dp(6), 0, 0);
         scroller.addView(bar);
-        addFormat(bar, "B", "Bold", () -> style(RichText.BOLD));
-        addFormat(bar, "H1", "First-level heading", () -> style(RichText.HEADING_1));
-        addFormat(bar, "H2", "Second-level heading", () -> style(RichText.HEADING_2));
-        addFormat(bar, "▌", "Highlight", () -> style(RichText.HIGHLIGHT));
-        addFormat(bar, "U", "Underline", () -> style(RichText.UNDERLINE));
-        addFormat(bar, "S", "Strikethrough", () -> style(RichText.STRIKE));
-        addFormat(bar, "•", "Bulleted list", () -> toggleMarker(RichText.BULLET));
-        addFormat(bar, "1.", "Numbered list", () -> toggleMarker("1. "));
-        addFormat(bar, "☐", "Checklist", () -> toggleMarker(RichText.CHECK_OPEN));
-        addFormat(bar, "⇥", "Increase indent", () -> indent(true));
-        addFormat(bar, "⇤", "Decrease indent", () -> indent(false));
-        addFormat(bar, "—", "Divider", this::insertDivider);
-        addFormat(bar, "🖼", "Insert picture", this::pickImage);
-        addFormat(bar, "📷", "Take photo", this::takePhoto);
-        addFormat(bar, "🎙", "Record audio", this::recordAudio);
+        MaterialButton undo = addFormat(bar, "↶", "Undo last edit", () -> history.restore(false));
+        MaterialButton redo = addFormat(bar, "↷", "Redo last edit", () -> history.restore(true));
+        history.onHistoryChanged(() -> {
+            undo.setEnabled(history.canUndo());
+            redo.setEnabled(history.canRedo());
+        });
+        body.setOnKeyListener((view, key, event) -> {
+            if (!event.isCtrlPressed() || (key != android.view.KeyEvent.KEYCODE_Z
+                    && key != android.view.KeyEvent.KEYCODE_Y)) return false;
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                history.restore(key == android.view.KeyEvent.KEYCODE_Y || event.isShiftPressed());
+                scheduleTextAutosave();
+            }
+            return true;
+        });
+        addFormat(bar, "¶", "Paragraph style", () -> {
+            String[] labels = {"Body", "Heading 1", "Heading 2", "Heading 3", "Heading 4",
+                    "Heading 5", "Heading 6", "Quote"};
+            new MaterialAlertDialogBuilder(this).setTitle("Paragraph style")
+                    .setItems(labels, (dialog, i) -> {
+                        String style = i == 0 ? null : i == 7 ? RichText.QUOTE : RichText.HEADINGS[i - 1];
+                        history.command(() -> formatting.setParagraph(style, false));
+                        scheduleTextAutosave();
+                    }).show();
+        });
+        addFormat(bar, "B", "Bold", () -> history.command(() -> formatting.toggleMark(RichText.BOLD)));
+        addFormat(bar, "I", "Italic", () -> history.command(() -> formatting.toggleMark(RichText.ITALIC)));
+        addFormat(bar, "☐", "Checklist", () -> history.command(() -> toggleMarker(RichText.CHECK_OPEN)));
+        addFormat(bar, "Format", "More text styles", () -> {
+            String[] labels = {"Highlight", "Underline", "Strikethrough", "Inline code"};
+            String[] styles = {RichText.HIGHLIGHT, RichText.UNDERLINE, RichText.STRIKE, RichText.CODE};
+            new MaterialAlertDialogBuilder(this).setTitle("Text style").setItems(labels,
+                    (dialog, i) -> {
+                        history.command(() -> formatting.toggleMark(styles[i]));
+                        scheduleTextAutosave();
+                    }).show();
+        });
+        addFormat(bar, "Align", "Paragraph alignment", () ->
+                new MaterialAlertDialogBuilder(this).setTitle("Paragraph alignment")
+                        .setItems(new String[]{"Start", "Center", "End"}, (dialog, i) -> {
+                            String align = i == 1 ? RichText.CENTER : i == 2 ? RichText.END : null;
+                            history.command(() -> formatting.setParagraph(align, true));
+                            scheduleTextAutosave();
+                        }).show());
+        addFormat(bar, "•", "Bulleted list", () -> history.command(() -> toggleMarker(RichText.BULLET)));
+        addFormat(bar, "1.", "Numbered list", () -> history.command(() -> toggleMarker("1. ")));
+        addFormat(bar, "⇥", "Increase indent", () -> history.command(() -> indent(true)));
+        addFormat(bar, "⇤", "Decrease indent", () -> history.command(() -> indent(false)));
+        addFormat(bar, "Insert", "Insert into note", () ->
+                new MaterialAlertDialogBuilder(this).setTitle("Insert")
+                        .setItems(new String[]{"Divider", "Picture", "Take photo", "Audio recording"},
+                                (dialog, i) -> {
+                                    if (i == 0) insertDivider();
+                                    else if (i == 1) pickImage();
+                                    else if (i == 2) takePhoto();
+                                    else recordAudio();
+                                }).show());
         return scroller;
     }
 
-    private void addFormat(LinearLayout bar, String label, String description, Runnable action) {
+    private MaterialButton addFormat(LinearLayout bar, String label, String description, Runnable action) {
         MaterialButton button = button(label);
         button.setContentDescription(description);
         button.setTooltipText(description);
@@ -968,24 +1229,15 @@ public final class NotesActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(44));
         lp.setMargins(0, 0, dp(6), 0);
         bar.addView(button, lp);
-    }
-
-    private void style(String type) {
-        int start = Math.min(body.getSelectionStart(), body.getSelectionEnd());
-        int end = Math.max(body.getSelectionStart(), body.getSelectionEnd());
-        if (start == end) {
-            // No selection: style the current line, like Xiaomi Notes does for headings.
-            start = RichText.lineStart(body.getText(), start);
-            end = RichText.lineEnd(body.getText(), end);
-        }
-        RichText.toggle(body.getText(), type, start, end);
+        return button;
     }
 
     /** Adds the marker to every selected line, or removes it when they all have it. */
     private void toggleMarker(String marker) {
         Editable text = body.getText();
         int first = RichText.lineStart(text, Math.min(body.getSelectionStart(), body.getSelectionEnd()));
-        int last = RichText.lineEnd(text, Math.max(body.getSelectionStart(), body.getSelectionEnd()));
+        int end = Math.max(body.getSelectionStart(), body.getSelectionEnd());
+        int last = RichText.lineEnd(text, body.hasSelection() ? end - 1 : end);
         List<Integer> starts = new ArrayList<>();
         for (int i = first; i <= last; i = RichText.lineEnd(text, i) + 1) {
             starts.add(i);
@@ -1011,11 +1263,14 @@ public final class NotesActivity extends Activity {
 
     private void indent(boolean in) {
         Editable text = body.getText();
-        int start = RichText.lineStart(text, body.getSelectionStart());
-        if (in) {
-            text.insert(start, RichText.INDENT);
-        } else if (RichText.indentOf(line(text, start)) > 0) {
-            text.delete(start, start + RichText.INDENT.length());
+        int first = RichText.lineStart(text, Math.min(body.getSelectionStart(), body.getSelectionEnd()));
+        int end = Math.max(body.getSelectionStart(), body.getSelectionEnd());
+        int start = RichText.lineStart(text, body.hasSelection() ? end - 1 : end);
+        while (start >= first) {
+            if (in) text.insert(start, RichText.INDENT);
+            else if (RichText.indentOf(line(text, start)) > 0) text.delete(start, start + RichText.INDENT.length());
+            if (start == first) break;
+            start = RichText.lineStart(text, start - 1);
         }
     }
 
@@ -1031,7 +1286,7 @@ public final class NotesActivity extends Activity {
     }
 
     /** Tapping a checkbox marks the item done or not done. */
-    private boolean toggleCheckOnTap(View view, MotionEvent event) {
+    private boolean toggleCheckOnTap(MotionEvent event, EditorHistory history) {
         if (event.getAction() != MotionEvent.ACTION_UP) return false;
         int offset = body.getOffsetForPosition(event.getX(), event.getY());
         Editable text = body.getText();
@@ -1046,17 +1301,11 @@ public final class NotesActivity extends Activity {
         if (offset > at + 2 || !(RichText.CHECK_OPEN.equals(marker)
                 || RichText.CHECK_DONE.equals(marker))) return false;
         boolean done = RichText.CHECK_OPEN.equals(marker);
-        text.replace(at, at + marker.length(), done ? RichText.CHECK_DONE : RichText.CHECK_OPEN);
-        int end = RichText.lineEnd(text, at);
-        int itemStart = at + marker.length();
-        // A done item is crossed out, as in Xiaomi Notes.
-        if (itemStart < end) {
-            for (android.text.style.StrikethroughSpan span
-                    : text.getSpans(itemStart, end, android.text.style.StrikethroughSpan.class)) {
-                text.removeSpan(span);
-            }
-            if (done) RichText.toggle(text, RichText.STRIKE, itemStart, end);
-        }
+        history.command(() -> {
+            text.replace(at, at + marker.length(), done ? RichText.CHECK_DONE : RichText.CHECK_OPEN);
+            int end = RichText.lineEnd(text, at);
+            RichText.set(text, RichText.STRIKE, at + marker.length(), end, done);
+        });
         scheduleTextAutosave();
         return true;
     }
@@ -1084,7 +1333,8 @@ public final class NotesActivity extends Activity {
                 text.delete(previous, newline + 1);
             } else {
                 String next = marker.matches("\\d+\\. ")
-                        ? (Integer.parseInt(marker.substring(0, marker.indexOf('.'))) + 1) + ". "
+                        ? new java.math.BigInteger(marker.substring(0, marker.indexOf('.')))
+                                .add(java.math.BigInteger.ONE) + ". "
                         : RichText.CHECK_DONE.equals(marker) ? RichText.CHECK_OPEN : marker;
                 text.insert(newline + 1, line.subSequence(0, indent) + next);
             }
@@ -1094,21 +1344,26 @@ public final class NotesActivity extends Activity {
     }
 
     private void editInk(NoteStore.Note note) {
+        if (note != null) {
+            try {
+                for (JSONArray page : InkDocument.read(note.inkJson))
+                    for (int i = 0; i < page.length(); i++) InkView.Stroke.fromJson(page.get(i));
+            } catch (JSONException | IllegalArgumentException failure) {
+                showList();
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("Cannot open handwriting")
+                        .setMessage("This note contains unreadable or unsupported ink data. "
+                                + "Its saved content has been preserved.")
+                        .setPositiveButton(android.R.string.ok, null).show();
+                return;
+            }
+        }
         rememberListPosition();
         drawing = true;
         mindMap = null;
         noteId = note == null ? -1 : note.id;
         openEditor(note == null ? "New ink note" : "Handwriting");
         configureEditorToolbar();
-
-        TextView eyebrow = textView("A PAGE FOR YOUR PEN", 12,
-                materialColor(androidx.appcompat.R.attr.colorPrimary, 0xff5e4b8b));
-        eyebrow.setLetterSpacing(.12f);
-        eyebrow.setTypeface(eyebrow.getTypeface(), android.graphics.Typeface.BOLD);
-        eyebrow.setPadding(dp(4), dp(4), dp(4), dp(12));
-        LinearLayout.LayoutParams eyebrowLp = new LinearLayout.LayoutParams(editorWidth(), -2);
-        eyebrowLp.gravity = Gravity.CENTER_HORIZONTAL;
-        editorHost.addView(eyebrow, eyebrowLp);
 
         title = field("", note == null ? "" : note.title, false);
         TextInputLayout titleLayout = outlinedField("Title", title);
@@ -1122,7 +1377,7 @@ public final class NotesActivity extends Activity {
         MaterialCardView paper = card();
         paper.setRadius(dp(30));
         paper.addView(ink, new FrameLayout.LayoutParams(-1, -1));
-        LinearLayout.LayoutParams inkLp = new LinearLayout.LayoutParams(editorWidth(), 0, 1);
+        LinearLayout.LayoutParams inkLp = new LinearLayout.LayoutParams(-1, 0, 1);
         inkLp.gravity = Gravity.CENTER_HORIZONTAL;
         inkLp.bottomMargin = dp(12);
         editorHost.addView(PenBar.wrap(this, ink, paper), inkLp);
@@ -1142,6 +1397,7 @@ public final class NotesActivity extends Activity {
         toolbar.getMenu().add(0, MENU_MOVE, 2, "Move to folder")
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
         if (drawing) {
+            toolbar.getMenu().add(0, MENU_PDF, 2, "Import PDF pages");
             toolbar.getMenu().add(0, MENU_CONVERT, 2, "Convert to text")
                     .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
         }
@@ -1161,6 +1417,9 @@ public final class NotesActivity extends Activity {
                 saveCurrent();
                 if (noteId >= 0) store.trash(noteId);
                 showList();
+            } else if (item.getItemId() == MENU_PDF && requireTransferIdle()) {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("application/pdf"), REQUEST_PDF);
             } else if (item.getItemId() == MENU_CONVERT) {
                 convertHandwriting();
             } else if (item.getItemId() == MENU_SHARE) {
@@ -1175,6 +1434,8 @@ public final class NotesActivity extends Activity {
                     NoteStore.NoteSummary current = summary(noteId);
                     boolean hide = current == null || !current.hidden;
                     store.setHidden(noteId, hide);
+                    NotesWidget.refresh(this);
+                    if (hide) showList();
                     Toast.makeText(this, hide ? "Hidden. Find it under Hidden notes."
                             : "No longer hidden", Toast.LENGTH_SHORT).show();
                 }
@@ -1277,6 +1538,7 @@ public final class NotesActivity extends Activity {
                     mindMap.serialize(), "");
             if (created) {
                 store.setMindMap(noteId, true);
+                if (hiddenUnlocked && FILTER_HIDDEN.equals(activeFilter)) store.setHidden(noteId, true);
                 if (currentFolder() > 0) store.moveToFolder(noteId, currentFolder());
             }
             NotesWidget.refresh(this);
@@ -1294,6 +1556,7 @@ public final class NotesActivity extends Activity {
             noteId = store.save(noteId, title.getText().toString(),
                     drawing ? "" : body.getText().toString(), drawing, inkJson,
                     drawing ? "" : RichText.serialize(body.getText()));
+            if (created && hiddenUnlocked && FILTER_HIDDEN.equals(activeFilter)) store.setHidden(noteId, true);
             // A note written while a folder is open belongs to that folder.
             if (created && currentFolder() > 0) store.moveToFolder(noteId, currentFolder());
             NotesWidget.refresh(this);
@@ -1505,17 +1768,32 @@ public final class NotesActivity extends Activity {
     @Override public void onBackPressed() {
         if (!requireTransferIdle()) return;
         if (title != null) saveAndReturn();
-        else showList();
+        else if (!tasksTab && !searchQuery.isEmpty()) {
+            searchQuery = "";
+            showList();
+        } else if (tasksTab || !"All".equals(activeFilter)) {
+            activeFilter = "All";
+            showList();
+        } else super.onBackPressed();
     }
 
     @Override protected void onStop() {
-        hiddenUnlocked = false;
-        if (activeFilter.equals(FILTER_HIDDEN)) activeFilter = "All";
+        if (hiddenUnlocked) {
+            NoteStore.NoteSummary current = title == null ? null : summary(noteId);
+            stoppedPrivateId = current != null && current.hidden ? noteId : -1;
+            hiddenUnlocked = false;
+            if (FILTER_HIDDEN.equals(activeFilter)) {
+                activeFilter = "All";
+                searchQuery = "";
+            }
+            if (stoppedPrivateId >= 0 || title == null && !tasksTab) showList();
+        }
         super.onStop();
     }
 
     @Override protected void onRestart() {
         super.onRestart();
+        if (!hiddenUnlocked) getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         // Hidden notes lock again once the app has left the screen.
         if (title == null && !tasksTab) showList();
     }
@@ -1635,7 +1913,7 @@ public final class NotesActivity extends Activity {
                     REQUEST_AUDIO_PERMISSION);
             return;
         }
-        AudioNotes.record(this, name -> insertAttachment(Attachments.AUDIO, name));
+        closeAudio = AudioNotes.record(this, name -> insertAttachment(Attachments.AUDIO, name));
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions,
@@ -1662,7 +1940,7 @@ public final class NotesActivity extends Activity {
 
     private void openAttachment(Attachments.AttachmentSpan attachment) {
         if (Attachments.AUDIO.equals(attachment.kind)) {
-            AudioNotes.play(this, attachment.name);
+            closeAudio = AudioNotes.play(this, attachment.name);
             return;
         }
         android.widget.ImageView image = new android.widget.ImageView(this);
@@ -1689,7 +1967,7 @@ public final class NotesActivity extends Activity {
 
     private void chooseShareKind() {
         saveCurrent();
-        String[] kinds = drawing ? new String[]{"Picture", "PDF"}
+        String[] kinds = drawing ? new String[]{"Picture · current page", "PDF · all pages"}
                 : new String[]{"Picture", "PDF", "Markdown"};
         new MaterialAlertDialogBuilder(this)
                 .setTitle("Export note")
@@ -1714,6 +1992,8 @@ public final class NotesActivity extends Activity {
                 android.text.Spanned text = body != null ? body.getText()
                         : new android.text.SpannableString(mindMap != null ? mindMap.outline() : "");
                 NoteExport.writeMarkdown(heading, text, out);
+            } else if (drawing && pendingShareKind == NoteExport.PDF) {
+                NoteExport.writeInkPdf(ink, out);
             } else {
                 android.graphics.Bitmap picture = drawing ? NoteExport.renderView(ink)
                         : mindMap != null ? NoteExport.renderView(mindMap)
@@ -1923,7 +2203,15 @@ public final class NotesActivity extends Activity {
         input.requestFocus();
     }
 
+    private void finishAudio() {
+        if (closeAudio != null) {
+            closeAudio.run();
+            closeAudio = null;
+        }
+    }
+
     @Override protected void onPause() {
+        finishAudio();
         cancelEditorAutosaves();
         saveCurrent();
         super.onPause();
