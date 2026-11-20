@@ -94,7 +94,9 @@ final class PenBar {
     private View build() {
         MaterialCardView card = new MaterialCardView(activity);
         card.setRadius(dp(28));
-        card.setCardElevation(dp(6));
+        card.setCardElevation(dp(4));
+        card.setStrokeWidth(dp(1));
+        card.setStrokeColor(color(com.google.android.material.R.attr.colorOutlineVariant, Color.LTGRAY));
         card.setCardBackgroundColor(color(
                 com.google.android.material.R.attr.colorSurfaceContainerHigh, Color.WHITE));
         HorizontalScrollView scroller = new HorizontalScrollView(activity);
@@ -104,7 +106,9 @@ final class PenBar {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(6), dp(6), dp(6), dp(6));
         scroller.addView(row);
-        card.addView(scroller);
+        LinearLayout dock = new LinearLayout(activity);
+        dock.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(dock);
 
         TextView handle = new TextView(activity);
         handle.setText("⋮⋮");
@@ -115,18 +119,23 @@ final class PenBar {
         handle.setMinHeight(dp(48));
         handle.setContentDescription("Move the pen bar");
         handle.setOnTouchListener(new Dragger(card));
-        row.addView(handle);
+        dock.addView(handle);
+        LinearLayout.LayoutParams scrollSize = new LinearLayout.LayoutParams(-2, -2, 1);
+        dock.addView(scroller, scrollSize);
 
         InkView.Pen[] pens = InkView.Pen.values();
         for (int i = 0; i < pens.length; i++) {
             InkView.Pen p = pens[i];
             MaterialButton button = tool(row, PEN_ICONS[i], PEN_LABELS[i]);
+            button.setIconSize(dp(34));
+            button.setIconTint(null);
             button.setOnClickListener(v -> {
                 if (pen == p && ink.mode() == InkView.Mode.DRAW) showPenSettings();
                 else selectPen(p);
             });
             penButtons.put(p, button);
         }
+        divider(row);
         eraserButton = tool(row, R.drawable.ic_tool_eraser, "Eraser");
         eraserButton.setOnClickListener(v -> {
             boolean erasing = ink.mode() == InkView.Mode.STROKE_ERASER
@@ -141,7 +150,14 @@ final class PenBar {
                 showLassoActions();
             else setMode(InkView.Mode.LASSO);
         });
-        rulerButton = tool(row, R.drawable.ic_tool_ruler, "Ruler");
+        divider(dock);
+        rulerButton = tool(dock, R.drawable.ic_tool_ruler, "Ruler");
+        rulerButton.setText("Ruler");
+        rulerButton.setAllCaps(false);
+        rulerButton.setTextSize(14);
+        rulerButton.setIconPadding(dp(6));
+        rulerButton.getLayoutParams().width = dp(92);
+        rulerButton.setCheckable(true);
         rulerButton.setTooltipText("Ruler: drag with one finger, rotate with two fingers");
         ink.setRuler(prefs.getBoolean("ruler_visible", false));
         rulerButton.setOnClickListener(v -> {
@@ -149,6 +165,7 @@ final class PenBar {
             prefs.edit().putBoolean("ruler_visible", ink.ruler()).apply();
             refresh();
         });
+        divider(row);
         tool(row, R.drawable.ic_tool_undo, "Undo").setOnClickListener(v -> ink.undo());
         tool(row, R.drawable.ic_tool_redo, "Redo").setOnClickListener(v -> ink.redo());
 
@@ -158,6 +175,7 @@ final class PenBar {
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(32), dp(32));
         dotLp.setMargins(dp(8), 0, dp(8), 0);
         row.addView(colorDot, dotLp);
+        divider(row);
         ink.setInputMode(prefs.getInt("input_mode",
                 prefs.getBoolean("stylus_only", false) ? 1 : 2));
         MaterialButton inputMode = tool(row, R.drawable.ic_tool_pen, "Pen input settings");
@@ -308,6 +326,14 @@ final class PenBar {
         builder.show();
     }
 
+    private void divider(LinearLayout group) {
+        View line = new View(activity);
+        line.setBackgroundColor(color(com.google.android.material.R.attr.colorOutlineVariant, Color.LTGRAY));
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(1), dp(24));
+        size.setMargins(dp(3), 0, dp(3), 0);
+        group.addView(line, size);
+    }
+
     private MaterialButton tool(LinearLayout row, int icon, String description) {
         MaterialButton button = new MaterialButton(activity, null,
                 com.google.android.material.R.attr.materialIconButtonStyle);
@@ -348,6 +374,8 @@ final class PenBar {
                 0xffe8def8);
         for (Map.Entry<InkView.Pen, MaterialButton> entry : penButtons.entrySet()) {
             boolean on = ink.mode() == InkView.Mode.DRAW && entry.getKey() == pen;
+            entry.getValue().setSelected(on);
+            entry.getValue().setStrokeWidth(on ? dp(1) : 0);
             entry.getValue().setBackgroundTintList(ColorStateList.valueOf(
                     on ? selected : Color.TRANSPARENT));
         }
@@ -357,6 +385,7 @@ final class PenBar {
                 erasing ? selected : Color.TRANSPARENT));
         lassoButton.setBackgroundTintList(ColorStateList.valueOf(
                 ink.mode() == InkView.Mode.LASSO ? selected : Color.TRANSPARENT));
+        rulerButton.setChecked(ink.ruler());
         rulerButton.setBackgroundTintList(ColorStateList.valueOf(
                 ink.ruler() ? selected : Color.TRANSPARENT));
         GradientDrawable dot = new GradientDrawable();
